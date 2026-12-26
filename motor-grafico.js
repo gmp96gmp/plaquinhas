@@ -2,9 +2,9 @@
  * ============================================================================
  * MODULO: motor-grafico.js
  * Aplicacao: Gerador de Plaquinhas de Buffet - Matos Restaurante
- * Funcao: Renderizacao Canvas 2D a 300 DPI (zero corte em fontes cursivas),
- *         recoloracao vetorial de logos/molduras, carimbos, mockup 3D diagonal
- *         sobre pedra Verde Ubatuba e exportacao de folhas A4 em PDF.
+ * Funcao: Renderizacao Canvas 2D em alta definicao (zero corte em cursivas),
+ *         recorte vetorial de viewBox SVG + reducao progressiva (mipmap),
+ *         carimbos, mockup 3D Verde Ubatuba e exportacao A4 PNG 360 DPI.
  * ============================================================================
  */
 
@@ -62,30 +62,69 @@ export const POSICOES_LOGO = [
 const DPI_IMPRESSAO = 300;
 const PX_POR_MM_300DPI = DPI_IMPRESSAO / 25.4;
 const FATOR_REDUCAO_MINIMA_FONTE = 0.80; // Maximo de 20% de reducao entre normal e menor
+const LARGURA_MASTER_LOGO_PX = 2400;
 
 
 // Bloco 2: Registro em Memoria de Logos, Molduras e Fontes Extras
 const registroAtivos = {
-  logos: new Map(),    // id -> { id, nomeExibicao, extensao, dataUrl, conteudoSvg, canvasAparado }
+  logos: new Map(),    // id -> { id, nomeExibicao, extensao, dataUrl, conteudoSvg, canvasAparado, temRasterEmbutido }
   molduras: new Map(), // id -> { id, nome, extensao, dataUrl, conteudoSvg, imagemCarregada, origem }
   fontesExtras: []     // [{ familia, nome, origem }]
 };
 
 const cacheLogosRecoloridas = new Map();
+const cacheLogosDimensionadas = new Map();
 let texturaFundoMockupCache = null;
 
-export async function registrarAtivosCarregados({ logos = [], molduras = [] }) {
+function limparCachesDeLogo() {
   cacheLogosRecoloridas.clear();
+  cacheLogosDimensionadas.clear();
+}
+
+function ativarSuavizacaoMaxima(ctx) {
+  if (!ctx) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+}
+
+export async function registrarAtivosCarregados({ logos = [], molduras = [] }) {
+  limparCachesDeLogo();
 
   for (const logo of logos) {
     const idLogo = logo.id || logo.nomeBase || `logo-${registroAtivos.logos.size + 1}`;
     const preparado = await prepararImagemLogo(logo);
     if (preparado) {
+      const temRasterEmbutido = Boolean(logo.conteudoSvg && /<image\b/i.test(logo.conteudoSvg));
+      if (temRasterEmbutido) {
+        console.warn(`[Matos] Aviso: O SVG "${logo.nomeExibicao || idLogo}" contem uma imagem rasterizada (<image>) embutida.`);
+      }
       registroAtivos.logos.set(idLogo, {
         ...logo,
         id: idLogo,
         nomeExibicao: logo.nomeExibicao || logo.nomeArquivo || 'Logo Matos',
-        canvasAparado: preparado
+        canvasAparado: preparado,
+        temRasterEmbutido
+      });
+    }
+  }
+
+  // Se o slot 'padrao' estiver ocupado por um PNG antigo do repositorio e houver
+  // um SVG vetorial carregado (ex: logo-matos.svg do Google Drive), promove o SVG para 'padrao'
+  const padraoAtual = registroAtivos.logos.get('padrao');
+  if (!padraoAtual || padraoAtual.extensao !== 'svg' || padraoAtual.temRasterEmbutido) {
+    const candidatosSvg = Array.from(registroAtivos.logos.values()).filter(
+      l => l.id !== 'padrao' && l.extensao === 'svg' && l.canvasAparado
+    );
+    const melhorSvg =
+      candidatosSvg.find(l => !l.temRasterEmbutido && /matos/i.test(`${l.nomeBase || ''} ${l.nomeExibicao || ''}`)) ||
+      candidatosSvg.find(l => !l.temRasterEmbutido) ||
+      candidatosSvg[0];
+
+    if (melhorSvg) {
+      registroAtivos.logos.set('padrao', {
+        ...melhorSvg,
+        id: 'padrao',
+        nomeExibicao: `${melhorSvg.nomeExibicao} (Padrão)`
       });
     }
   }
@@ -121,8 +160,12 @@ export async function adicionarLogoUploadLocal(arquivo) {
   const canvasAparado = await prepararImagemLogo(itemBruto);
   if (!canvasAparado) throw new Error('Nao foi possivel processar a imagem da logo enviada.');
 
-  cacheLogosRecoloridas.clear();
-  const itemFinal = { ...itemBruto, canvasAparado };
+  limparCachesDeLogo();
+  const itemFinal = {
+    ...itemBruto,
+    canvasAparado,
+    temRasterEmbutido: Boolean(lido.conteudoSvg && /<image\b/i.test(lido.conteudoSvg))
+  };
   registroAtivos.logos.set(idLogo, itemFinal);
   return itemFinal;
 }
@@ -245,33 +288,59 @@ export function listarFontesDisponiveis() {
 }
 
 
-// Bloco 3: Processamento Vetorial SVG, Corte de Margens Transparentes e Recoloracao
-function normalizarSvgParaAltaDefinicao(textoSvg) {
-  if (!textoSvg || typeof textoSvg !== 'string') return null;
-  let svg = textoSvg.trim();
-  const matchViewBox = svg.match(/viewBox=["']\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*["']/i);
+// Bloco 3: Recorte Vetorial de SVG, Remocao Suave de Fundo Branco e Mipmap 2x
+function extrairViewBoxSvg(textoSvg) {
+  const tagSvgMatch = textoSvg.match(/<svg\b[^>]*>/i);
+  const tagSvg = tagSvgMatch ? tagSvgMatch[0] : '';
 
-  if (matchViewBox) {
-    const vbLarg = Math.max(1, parseFloat(matchViewBox[3]) || 1200);
-    const vbAlt = Math.max(1, parseFloat(matchViewBox[4]) || 500);
-    const larguraAlvo = 1600;
-    const alturaAlvo = Math.round((vbAlt / vbLarg) * larguraAlvo);
-
-    svg = svg.replace(/<svg\b([^>]*)>/i, (completo, atributos) => {
-      const semDimensoes = atributos
-        .replace(/\b(width|height)=["'][^"']*["']/gi, '')
-        .trim();
-      return `<svg ${semDimensoes} width="${larguraAlvo}" height="${alturaAlvo}">`;
-    });
+  const vbMatch = tagSvg.match(
+    /viewBox=["']\s*([+-]?\d*\.?\d+)\s*[\s,]+\s*([+-]?\d*\.?\d+)\s*[\s,]+\s*([+-]?\d*\.?\d+)\s*[\s,]+\s*([+-]?\d*\.?\d+)\s*["']/i
+  );
+  if (vbMatch) {
+    return {
+      x: parseFloat(vbMatch[1]) || 0,
+      y: parseFloat(vbMatch[2]) || 0,
+      w: Math.max(1, parseFloat(vbMatch[3]) || 1200),
+      h: Math.max(1, parseFloat(vbMatch[4]) || 500)
+    };
   }
 
-  return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(svg)))}`;
+  const wMatch = tagSvg.match(/\bwidth=["']\s*([\d.]+)\s*(px|pt|mm|cm|in)?\s*["']/i);
+  const hMatch = tagSvg.match(/\bheight=["']\s*([\d.]+)\s*(px|pt|mm|cm|in)?\s*["']/i);
+
+  const w = wMatch ? Math.max(1, parseFloat(wMatch[1])) : 1200;
+  const h = hMatch ? Math.max(1, parseFloat(hMatch[1])) : 500;
+  return { x: 0, y: 0, w, h };
 }
 
-function carregarElementoImagem(conteudoSvg, dataUrl) {
+function construirDataUrlSvgComViewBox(textoSvg, vb, largPx, altPx, forcarEsticar = false) {
+  const preserve = forcarEsticar ? ' preserveAspectRatio="none"' : '';
+  const svgAjustado = textoSvg.trim().replace(/<svg\b([^>]*)>/i, (_completo, atributos) => {
+    const limpos = atributos
+      .replace(/\b(width|height|viewBox|preserveAspectRatio)=["'][^"']*["']/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    return `<svg ${limpos} viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" width="${largPx}" height="${altPx}"${preserve}>`;
+  });
+
+  return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(svgAjustado)))}`;
+}
+
+function normalizarSvgParaAltaDefinicao(textoSvg, largAlvo = LARGURA_MASTER_LOGO_PX) {
+  if (!textoSvg || typeof textoSvg !== 'string') return null;
+  const vb = extrairViewBoxSvg(textoSvg);
+  let larg = largAlvo;
+  let alt = Math.max(1, Math.round((vb.h / vb.w) * larg));
+  if (alt > largAlvo) {
+    alt = largAlvo;
+    larg = Math.max(1, Math.round((vb.w / vb.h) * alt));
+  }
+  return construirDataUrlSvgComViewBox(textoSvg, vb, larg, alt, false);
+}
+
+function carregarImagemDeSrc(src) {
   return new Promise(resolve => {
-    const srcFinal = conteudoSvg ? normalizarSvgParaAltaDefinicao(conteudoSvg) : dataUrl;
-    if (!srcFinal) {
+    if (!src) {
       resolve(null);
       return;
     }
@@ -279,49 +348,104 @@ function carregarElementoImagem(conteudoSvg, dataUrl) {
     img.crossOrigin = 'anonymous';
     img.onload = () => resolve(img);
     img.onerror = () => resolve(null);
-    img.src = srcFinal;
+    img.src = src;
   });
 }
 
+function carregarElementoImagem(conteudoSvg, dataUrl) {
+  const srcFinal = conteudoSvg ? normalizarSvgParaAltaDefinicao(conteudoSvg) : dataUrl;
+  return carregarImagemDeSrc(srcFinal);
+}
+
 async function prepararImagemLogo(dadosLogo) {
+  // Caminho 1: SVG Vetorial -> Recorta o viewBox antes de rasterizar em 2400px
+  if (dadosLogo.conteudoSvg && typeof dadosLogo.conteudoSvg === 'string') {
+    const canvasSvg = await rasterizarSvgVetorialComZoomNaArte(dadosLogo.conteudoSvg);
+    if (canvasSvg) return canvasSvg;
+  }
+
+  // Caminho 2: Imagem raster (PNG, WebP, JPG) ou fallback de SVG
   const img = await carregarElementoImagem(dadosLogo.conteudoSvg, dadosLogo.dataUrl);
   if (!img) return null;
   return apararMargensTransparentesLogo(img);
 }
 
-function apararMargensTransparentesLogo(img) {
-  const largMax = 1600;
-  const escala = img.naturalWidth > largMax ? largMax / img.naturalWidth : 1;
-  const larg = Math.max(1, Math.round((img.naturalWidth || img.width || 800) * escala));
-  const alt = Math.max(1, Math.round((img.naturalHeight || img.height || 350) * escala));
+async function rasterizarSvgVetorialComZoomNaArte(textoSvg) {
+  const vbOriginal = extrairViewBoxSvg(textoSvg);
+  const largScan = 1000;
+  const altScan = Math.max(1, Math.min(2000, Math.round((vbOriginal.h / vbOriginal.w) * largScan)));
 
-  const temp = document.createElement('canvas');
-  temp.width = larg;
-  temp.height = alt;
-  const ctx = temp.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0, larg, alt);
+  const srcScan = construirDataUrlSvgComViewBox(textoSvg, vbOriginal, largScan, altScan, true);
+  const imgScan = await carregarImagemDeSrc(srcScan);
+  if (!imgScan) return null;
 
+  const canvasScan = document.createElement('canvas');
+  canvasScan.width = largScan;
+  canvasScan.height = altScan;
+  const ctxScan = canvasScan.getContext('2d', { willReadFrequently: true });
+  ativarSuavizacaoMaxima(ctxScan);
+  ctxScan.drawImage(imgScan, 0, 0, largScan, altScan);
+
+  removerFundoBrancoSuaveSeOpaco(ctxScan, largScan, altScan);
+  const limitesScan = detectarCaixaTinta(ctxScan, largScan, altScan);
+  if (!limitesScan) return null;
+
+  // Converte a caixa encontrada de volta para coordenadas vetoriais do viewBox
+  const folga = 0.01;
+  const fx0 = Math.max(0, limitesScan.minX / largScan - folga);
+  const fy0 = Math.max(0, limitesScan.minY / altScan - folga);
+  const fx1 = Math.min(1, (limitesScan.maxX + 1) / largScan + folga);
+  const fy1 = Math.min(1, (limitesScan.maxY + 1) / altScan + folga);
+
+  const vbRecortado = {
+    x: vbOriginal.x + fx0 * vbOriginal.w,
+    y: vbOriginal.y + fy0 * vbOriginal.h,
+    w: Math.max(0.5, (fx1 - fx0) * vbOriginal.w),
+    h: Math.max(0.5, (fy1 - fy0) * vbOriginal.h)
+  };
+
+  let largMaster = LARGURA_MASTER_LOGO_PX;
+  let altMaster = Math.max(1, Math.round((vbRecortado.h / vbRecortado.w) * largMaster));
+  if (altMaster > LARGURA_MASTER_LOGO_PX) {
+    altMaster = LARGURA_MASTER_LOGO_PX;
+    largMaster = Math.max(1, Math.round((vbRecortado.w / vbRecortado.h) * altMaster));
+  }
+
+  const srcMaster = construirDataUrlSvgComViewBox(textoSvg, vbRecortado, largMaster, altMaster, false);
+  const imgMaster = await carregarImagemDeSrc(srcMaster);
+  if (!imgMaster) return apararMargensTransparentesLogo(imgScan);
+
+  return apararMargensTransparentesLogo(imgMaster);
+}
+
+function removerFundoBrancoSuaveSeOpaco(ctx, larg, alt) {
   const imgData = ctx.getImageData(0, 0, larg, alt);
   const px = imgData.data;
 
-  // Se for um PNG antigo com fundo branco solido nos 4 cantos, converte o branco puro em transparente
   const cantos = [0, (larg - 1) * 4, (alt - 1) * larg * 4, ((alt * larg) - 1) * 4];
   const fundoBrancoOpaco = cantos.every(
     i => px[i] > 244 && px[i + 1] > 244 && px[i + 2] > 244 && px[i + 3] > 244
   );
 
-  if (fundoBrancoOpaco) {
-    for (let i = 0; i < px.length; i += 4) {
-      const brilho = (px[i] + px[i + 1] + px[i + 2]) / 3;
-      if (brilho > 245) {
-        px[i + 3] = 0;
-      } else if (brilho > 200) {
-        px[i + 3] = Math.round(((245 - brilho) / 45) * px[i + 3]);
-      }
+  if (!fundoBrancoOpaco) return;
+
+  // Desmixagem proporcional suave: preserva o anti-aliasing completo das bordas das letras
+  for (let i = 0; i < px.length; i += 4) {
+    const menorCanal = Math.min(px[i], px[i + 1], px[i + 2]);
+    const distanciaDoBranco = 255 - menorCanal;
+    if (distanciaDoBranco <= 6) {
+      px[i + 3] = 0;
+    } else if (distanciaDoBranco < 246) {
+      const fatorAlfa = (distanciaDoBranco - 6) / 240;
+      px[i + 3] = Math.round(px[i + 3] * fatorAlfa);
     }
-    ctx.putImageData(imgData, 0, 0);
   }
 
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function detectarCaixaTinta(ctx, larg, alt) {
+  const px = ctx.getImageData(0, 0, larg, alt).data;
   let minX = larg;
   let minY = alt;
   let maxX = -1;
@@ -330,7 +454,7 @@ function apararMargensTransparentesLogo(img) {
   for (let y = 0; y < alt; y++) {
     for (let x = 0; x < larg; x++) {
       const alfa = px[(y * larg + x) * 4 + 3];
-      if (alfa > 12) {
+      if (alfa > 10) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -339,22 +463,46 @@ function apararMargensTransparentesLogo(img) {
     }
   }
 
-  if (maxX < minX || maxY < minY) return temp;
+  if (maxX < minX || maxY < minY) return null;
+  return { minX, minY, maxX, maxY };
+}
+
+function apararMargensTransparentesLogo(img) {
+  const largMax = LARGURA_MASTER_LOGO_PX;
+  const largNat = img.naturalWidth || img.width || 1200;
+  const altNat = img.naturalHeight || img.height || 500;
+  const escala = Math.max(largNat, altNat) > largMax ? largMax / Math.max(largNat, altNat) : 1;
+
+  const larg = Math.max(1, Math.round(largNat * escala));
+  const alt = Math.max(1, Math.round(altNat * escala));
+
+  const temp = document.createElement('canvas');
+  temp.width = larg;
+  temp.height = alt;
+  const ctx = temp.getContext('2d', { willReadFrequently: true });
+  ativarSuavizacaoMaxima(ctx);
+  ctx.drawImage(img, 0, 0, larg, alt);
+
+  removerFundoBrancoSuaveSeOpaco(ctx, larg, alt);
+  const caixa = detectarCaixaTinta(ctx, larg, alt);
+  if (!caixa) return temp;
 
   const pad = 4;
-  const recX = Math.max(0, minX - pad);
-  const recY = Math.max(0, minY - pad);
-  const recLarg = Math.min(larg - recX, maxX - minX + 1 + pad * 2);
-  const recAlt = Math.min(alt - recY, maxY - minY + 1 + pad * 2);
+  const recX = Math.max(0, caixa.minX - pad);
+  const recY = Math.max(0, caixa.minY - pad);
+  const recLarg = Math.min(larg - recX, caixa.maxX - caixa.minX + 1 + pad * 2);
+  const recAlt = Math.min(alt - recY, caixa.maxY - caixa.minY + 1 + pad * 2);
 
   const aparado = document.createElement('canvas');
   aparado.width = recLarg;
   aparado.height = recAlt;
-  aparado.getContext('2d').drawImage(temp, recX, recY, recLarg, recAlt, 0, 0, recLarg, recAlt);
+  const ctxAparado = aparado.getContext('2d');
+  ativarSuavizacaoMaxima(ctxAparado);
+  ctxAparado.drawImage(temp, recX, recY, recLarg, recAlt, 0, 0, recLarg, recAlt);
   return aparado;
 }
 
-function obterLogoRecolorida(logoId, corHex) {
+function obterLogoMasterRecolorida(logoId, corHex) {
   const cor = normalizarHex(corHex);
   let entrada = registroAtivos.logos.get(logoId);
   if (!entrada && registroAtivos.logos.size > 0) {
@@ -372,6 +520,7 @@ function obterLogoRecolorida(logoId, corHex) {
   colorido.width = base.width;
   colorido.height = base.height;
   const ctx = colorido.getContext('2d');
+  ativarSuavizacaoMaxima(ctx);
 
   ctx.drawImage(base, 0, 0);
   ctx.globalCompositeOperation = 'source-in';
@@ -381,6 +530,49 @@ function obterLogoRecolorida(logoId, corHex) {
 
   cacheLogosRecoloridas.set(chaveCache, colorido);
   return colorido;
+}
+
+// Reduz a logo em passos progressivos de 50% (Mipmap) ate a medida exata em pixels do card
+function obterLogoDimensionadaNitida(logoId, corHex, largAlvoPx, altAlvoPx) {
+  const master = obterLogoMasterRecolorida(logoId, corHex);
+  if (!master) return null;
+
+  const wFinal = Math.max(1, Math.round(largAlvoPx));
+  const hFinal = Math.max(1, Math.round(altAlvoPx));
+  const chaveDim = `${logoId}_${normalizarHex(corHex)}_${wFinal}x${hFinal}`;
+
+  if (cacheLogosDimensionadas.has(chaveDim)) {
+    return cacheLogosDimensionadas.get(chaveDim);
+  }
+
+  let atual = master;
+  while (atual.width > wFinal * 1.85 && atual.height > hFinal * 1.85) {
+    const meioW = Math.max(wFinal, Math.round(atual.width * 0.5));
+    const meioH = Math.max(hFinal, Math.round(atual.height * 0.5));
+    const etapa = document.createElement('canvas');
+    etapa.width = meioW;
+    etapa.height = meioH;
+    const ctxEtapa = etapa.getContext('2d');
+    ativarSuavizacaoMaxima(ctxEtapa);
+    ctxEtapa.drawImage(atual, 0, 0, meioW, meioH);
+    atual = etapa;
+  }
+
+  if (atual.width !== wFinal || atual.height !== hFinal) {
+    const destino = document.createElement('canvas');
+    destino.width = wFinal;
+    destino.height = hFinal;
+    const ctxDest = destino.getContext('2d');
+    ativarSuavizacaoMaxima(ctxDest);
+    ctxDest.drawImage(atual, 0, 0, wFinal, hFinal);
+    atual = destino;
+  }
+
+  if (cacheLogosDimensionadas.size > 160) {
+    cacheLogosDimensionadas.clear();
+  }
+  cacheLogosDimensionadas.set(chaveDim, atual);
+  return atual;
 }
 
 function lerArquivoLocal(arquivo) {
@@ -465,15 +657,23 @@ export function obterSubtituloAtivoPrato(itemPrato = {}) {
 }
 
 
-// Bloco 5: Desenho Vetorial do Card 2D (Molduras, Logo, Carimbos e Texto sem Cortes)
+// Bloco 5: Desenho Vetorial do Card 2D (Molduras, Logo Nitida, Carimbos e Texto)
 export function desenharCardPlaquinha2D(canvas, itemPrato = {}, opcoes = {}) {
   const layoutGlobal = opcoes.layoutGlobal || {};
   const categorias = opcoes.categorias || [];
   const ocultarEtiquetas = Boolean(opcoes.ocultarEtiquetasImpressao);
   const geometria = calcularGeometriaFolhaA4(layoutGlobal);
 
-  const larguraPx = opcoes.larguraPx || Math.round(geometria.larguraCardMm * PX_POR_MM_300DPI);
-  const alturaPx = opcoes.alturaPx || Math.round(geometria.alturaFrenteCardMm * PX_POR_MM_300DPI);
+  // Aplica supersampling para telas Retina / HiDPI nas previas de interface
+  const dpr = (!opcoes.desativarEscalaDpr && typeof window !== 'undefined')
+    ? Math.min(2, Math.max(1.5, window.devicePixelRatio || 1.5))
+    : 1;
+
+  const baseLargPx = opcoes.larguraPx || Math.round(geometria.larguraCardMm * PX_POR_MM_300DPI);
+  const baseAltPx = opcoes.alturaPx || Math.round(geometria.alturaFrenteCardMm * PX_POR_MM_300DPI);
+
+  const larguraPx = opcoes.larguraPx ? Math.round(baseLargPx * dpr) : baseLargPx;
+  const alturaPx = opcoes.alturaPx ? Math.round(baseAltPx * dpr) : baseAltPx;
 
   if (canvas.width !== larguraPx || canvas.height !== alturaPx) {
     canvas.width = larguraPx;
@@ -481,6 +681,7 @@ export function desenharCardPlaquinha2D(canvas, itemPrato = {}, opcoes = {}) {
   }
 
   const ctx = canvas.getContext('2d');
+  ativarSuavizacaoMaxima(ctx);
   desenharCardEmContexto(ctx, 0, 0, larguraPx, alturaPx, itemPrato, {
     layoutGlobal,
     categorias,
@@ -494,6 +695,7 @@ function desenharCardEmContexto(ctx, posX, posY, larg, alt, itemPrato, opcoes) {
   const escalaMm = larg / (opcoes.larguraRefMm || 70);
 
   ctx.save();
+  ativarSuavizacaoMaxima(ctx);
   ctx.translate(posX, posY);
 
   // Recorte de seguranca nos limites exatos do card
@@ -513,7 +715,7 @@ function desenharCardEmContexto(ctx, posX, posY, larg, alt, itemPrato, opcoes) {
   let reservaTopo = recuoInterno;
   let reservaRodape = recuoInterno;
 
-  // 3.1. Desenha Logo na posicao selecionada (6 posicoes + sem logo)
+  // 3.1. Desenha Logo na posicao selecionada com reducao progressiva (mipmap)
   if (estilo.posicaoLogo !== 'sem-logo') {
     const zonasLogo = desenharLogoCard(ctx, larg, alt, recuoInterno, estilo);
     reservaTopo = Math.max(reservaTopo, zonasLogo.ocupacaoTopo);
@@ -566,10 +768,10 @@ function desenharCardEmContexto(ctx, posX, posY, larg, alt, itemPrato, opcoes) {
 function desenharMolduraCard(ctx, larg, alt, escalaMm, molduraId, corBorda) {
   if (molduraId === 'sem-moldura') return;
 
-  // Verifica se e uma moldura externa (Google Drive ou Upload local)
   if (registroAtivos.molduras.has(molduraId)) {
     const molduraExt = registroAtivos.molduras.get(molduraId);
     if (molduraExt && molduraExt.imagemCarregada) {
+      ativarSuavizacaoMaxima(ctx);
       ctx.drawImage(molduraExt.imagemCarregada, 0, 0, larg, alt);
       return;
     }
@@ -624,7 +826,6 @@ function desenharMolduraCard(ctx, larg, alt, escalaMm, molduraId, corBorda) {
     ctx.lineWidth = espessura * 0.9;
     ctx.strokeRect(m, m, larg - m * 2, alt - m * 2);
   } else {
-    // Padrao: dupla-classica (igual a plaquinha real de aluminio)
     const gap = Math.max(2, 0.85 * escalaMm);
     ctx.lineWidth = espessura * 1.45;
     ctx.strokeRect(m, m, larg - m * 2, alt - m * 2);
@@ -652,7 +853,6 @@ function desenharArranjoFloralAquarela(ctx, larg, alt, margem) {
   const raioFlor = Math.min(larg, alt) * 0.085;
   const pintarCantoFloral = (cx, cy, dirX, dirY) => {
     ctx.save();
-    // Folhas suaves verde-oliva
     ctx.fillStyle = 'rgba(74, 103, 65, 0.42)';
     for (let i = 0; i < 3; i++) {
       ctx.beginPath();
@@ -667,7 +867,6 @@ function desenharArranjoFloralAquarela(ctx, larg, alt, margem) {
       );
       ctx.fill();
     }
-    // Petalas terracota/aquarela (inspiradas na foto de referencia inicial)
     ctx.fillStyle = 'rgba(194, 92, 58, 0.55)';
     for (let a = 0; a < 5; a++) {
       const ang = (a / 5) * Math.PI * 2;
@@ -696,15 +895,15 @@ function desenharLogoCard(ctx, larg, alt, recuo, estilo) {
   const pos = estilo.posicaoLogo;
   const ehCanto = pos.endsWith('esquerdo') || pos.endsWith('direito');
 
-  const altMaxLogo = alt * (ehCanto ? 0.145 : 0.165);
-  const largMaxLogo = larg * (ehCanto ? 0.26 : 0.34);
-  const canvasLogo = obterLogoRecolorida(estilo.logoId, estilo.corLogo);
+  const altMaxLogo = alt * (ehCanto ? 0.155 : 0.175);
+  const largMaxLogo = larg * (ehCanto ? 0.28 : 0.36);
+  const canvasMaster = obterLogoMasterRecolorida(estilo.logoId, estilo.corLogo);
 
   let largDesenho = largMaxLogo;
   let altDesenho = altMaxLogo;
 
-  if (canvasLogo) {
-    const prop = canvasLogo.width / Math.max(1, canvasLogo.height);
+  if (canvasMaster) {
+    const prop = canvasMaster.width / Math.max(1, canvasMaster.height);
     if (largMaxLogo / altMaxLogo > prop) {
       altDesenho = altMaxLogo;
       largDesenho = altDesenho * prop;
@@ -714,32 +913,39 @@ function desenharLogoCard(ctx, larg, alt, recuo, estilo) {
     }
   }
 
-  let x = (larg - largDesenho) / 2;
-  let y = alt - recuo - altDesenho;
+  const largInt = Math.max(1, Math.round(largDesenho));
+  const altInt = Math.max(1, Math.round(altDesenho));
+
+  let x = (larg - largInt) / 2;
+  let y = alt - recuo - altInt;
 
   if (pos.includes('esquerdo')) x = recuo * 1.15;
-  if (pos.includes('direito')) x = larg - recuo * 1.15 - largDesenho;
+  if (pos.includes('direito')) x = larg - recuo * 1.15 - largInt;
   if (pos.startsWith('topo-')) y = recuo * 0.95;
-  if (pos.startsWith('rodape-')) y = alt - recuo * 0.95 - altDesenho;
+  if (pos.startsWith('rodape-')) y = alt - recuo * 0.95 - altInt;
 
-  if (canvasLogo) {
-    ctx.drawImage(canvasLogo, x, y, largDesenho, altDesenho);
+  const xInt = Math.round(x);
+  const yInt = Math.round(y);
+
+  if (canvasMaster) {
+    const logoNitida = obterLogoDimensionadaNitida(estilo.logoId, estilo.corLogo, largInt, altInt);
+    ativarSuavizacaoMaxima(ctx);
+    ctx.drawImage(logoNitida, xInt, yInt, largInt, altInt);
   } else {
-    // Fallback tipografico caso logo-matos.svg ainda nao esteja na pasta
     ctx.save();
     ctx.fillStyle = estilo.corLogo;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = `italic ${Math.round(altDesenho * 0.72)}px "Great Vibes", "Courgette", serif`;
-    ctx.fillText('Matos', x + largDesenho / 2, y + altDesenho * 0.44);
-    ctx.font = `600 ${Math.round(altDesenho * 0.23)}px "Montserrat", sans-serif`;
-    ctx.fillText('RESTAURANTE', x + largDesenho / 2, y + altDesenho * 0.86);
+    ctx.font = `italic ${Math.round(altInt * 0.72)}px "Great Vibes", "Courgette", serif`;
+    ctx.fillText('Matos', xInt + largInt / 2, yInt + altInt * 0.44);
+    ctx.font = `600 ${Math.round(altInt * 0.23)}px "Montserrat", sans-serif`;
+    ctx.fillText('RESTAURANTE', xInt + largInt / 2, yInt + altInt * 0.86);
     ctx.restore();
   }
 
   return {
-    ocupacaoTopo: pos.startsWith('topo-') ? (y + altDesenho + alt * 0.02) : recuo,
-    ocupacaoRodape: pos.startsWith('rodape-') ? (alt - y + alt * 0.02) : recuo
+    ocupacaoTopo: pos.startsWith('topo-') ? (yInt + altInt + alt * 0.02) : recuo,
+    ocupacaoRodape: pos.startsWith('rodape-') ? (alt - yInt + alt * 0.02) : recuo
   };
 }
 
@@ -778,7 +984,6 @@ function desenharCarimbosAvisos(
     return { ...item, largTotal };
   });
 
-  // Escala horizontal suave caso haja 3 ou 4 carimbos simultaneos na mesma linha
   const largDisponivel = larg - recuo * 2.3;
   const somaLarguras = medidos.reduce((acc, m) => acc + m.largTotal, 0) + espacoEntre * (medidos.length - 1);
   const fatorAjuste = somaLarguras > largDisponivel ? largDisponivel / somaLarguras : 1;
@@ -908,11 +1113,9 @@ function desenharTipografiaPrato(ctx, itemPrato, estilo, escalaMm, areaX, areaY,
 
   const textoSubtitulo = obterSubtituloAtivoPrato(itemPrato);
 
-  // Converte tamanhoFonteBase (pontos tipograficos) em pixels proporcionais ao card
   const pxBaseNormal = Math.max(10, (estilo.tamanhoFonteBase * 0.3528) * escalaMm);
-  const pxMinimoPermitido = pxBaseNormal * FATOR_REDUCAO_MINIMA_FONTE; // Max 20% menor
+  const pxMinimoPermitido = pxBaseNormal * FATOR_REDUCAO_MINIMA_FONTE;
 
-  // Reserva espaco para subtitulo caso ativo
   const pxSubtitulo = Math.max(7, pxBaseNormal * 0.38);
   let linhasSubtitulo = [];
   let altBlocoSubtitulo = 0;
@@ -925,7 +1128,6 @@ function desenharTipografiaPrato(ctx, itemPrato, estilo, escalaMm, areaX, areaY,
 
   const altDisponivelTitulo = Math.max(pxMinimoPermitido * 1.5, areaAlt - altBlocoSubtitulo);
 
-  // Busca o maior tamanho entre 100% e 80% que acomode o nome em ate 2 linhas sem estourar largura/altura
   let tamanhoEscolhido = pxMinimoPermitido;
   let linhasEscolhidas = [nomeBruto];
 
@@ -958,7 +1160,6 @@ function desenharTipografiaPrato(ctx, itemPrato, estilo, escalaMm, areaX, areaY,
   ctx.textBaseline = 'alphabetic';
   ctx.font = `400 ${tamanhoEscolhido.toFixed(2)}px "${estilo.fonteFamilia}", "Courgette", serif`;
 
-  // Medicao real de ascendentes e descendentes para centralizar letras cursivas sem qualquer corte
   const metricasTitulo = medirBlocoLinhasReais(ctx, linhasEscolhidas, tamanhoEscolhido);
   const altConjuntoTotal = metricasTitulo.alturaTotal + altBlocoSubtitulo;
 
@@ -1015,7 +1216,6 @@ function quebrarTextoSemCortarPalavras(ctx, texto, largMax) {
   const palavras = texto.split(/\s+/);
   if (palavras.length === 1) return [texto];
 
-  // Se cabe em 2 linhas, escolhe o ponto de divisao mais equilibrado visualmente
   let melhorPar = null;
   let menorLarguraMaxima = Infinity;
 
@@ -1078,8 +1278,12 @@ function calcularLuminanciaHex(hex) {
 
 // Bloco 7: Mockup 3D na Diagonal (Pedra Verde Ubatuba Preta + Buffet ao Fundo)
 export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
-  const larg = opcoes.larguraMockupPx || 680;
-  const alt = opcoes.alturaMockupPx || 440;
+  const dpr = typeof window !== 'undefined'
+    ? Math.min(2, Math.max(1.5, window.devicePixelRatio || 1.5))
+    : 1.5;
+
+  const larg = Math.round((opcoes.larguraMockupPx || 680) * dpr);
+  const alt = Math.round((opcoes.alturaMockupPx || 440) * dpr);
 
   if (canvas.width !== larg || canvas.height !== alt) {
     canvas.width = larg;
@@ -1087,19 +1291,21 @@ export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
   }
 
   const ctx = canvas.getContext('2d');
+  ativarSuavizacaoMaxima(ctx);
   const layoutGlobal = opcoes.layoutGlobal || {};
   const geometria = calcularGeometriaFolhaA4(layoutGlobal);
 
-  // 1. Renderiza o card 2D em um buffer limpo
+  // 1. Renderiza o card 2D em alta definicao em buffer proprio
   const propCard = geometria.larguraCardMm / Math.max(25, geometria.alturaFrenteCardMm);
   const cardBuffer = document.createElement('canvas');
-  const altBuffer = 340;
+  const altBuffer = 560;
   const largBuffer = Math.round(altBuffer * propCard);
 
   desenharCardPlaquinha2D(cardBuffer, itemPrato, {
     ...opcoes,
     larguraPx: largBuffer,
-    alturaPx: altBuffer
+    alturaPx: altBuffer,
+    desativarEscalaDpr: true
   });
 
   // 2. Desenha cenario (buffet termico desfocado ao fundo + pedra Verde Ubatuba preta polida)
@@ -1125,12 +1331,12 @@ export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
   // 4. Sombra de contato e reflexo suave na pedra polida
   ctx.save();
   ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
-  ctx.filter = 'blur(10px)';
+  ctx.filter = `blur(${Math.round(10 * dpr)}px)`;
   ctx.beginPath();
-  ctx.moveTo(baseEsqX - 8, baseEsqY + 4);
-  ctx.lineTo(baseDirX + 26, baseDirY + 10);
-  ctx.lineTo(baseDirX + 54, baseDirY - 26);
-  ctx.lineTo(baseEsqX + 28, baseEsqY - 30);
+  ctx.moveTo(baseEsqX - 8 * dpr, baseEsqY + 4 * dpr);
+  ctx.lineTo(baseDirX + 26 * dpr, baseDirY + 10 * dpr);
+  ctx.lineTo(baseDirX + 54 * dpr, baseDirY - 26 * dpr);
+  ctx.lineTo(baseEsqX + 28 * dpr, baseEsqY - 30 * dpr);
   ctx.closePath();
   ctx.fill();
   ctx.restore();
@@ -1150,20 +1356,19 @@ export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
     ctx.closePath();
     ctx.fill();
   } else {
-    // Base traseira do suporte de aluminio escovado
     ctx.fillStyle = '#64748B';
     ctx.beginPath();
     ctx.moveTo(baseDirX, baseDirY);
-    ctx.lineTo(baseDirX + 36, baseDirY - 18);
-    ctx.lineTo(baseDirX + 28, baseDirY - 24);
-    ctx.lineTo(baseDirX - 4, baseDirY - 6);
+    ctx.lineTo(baseDirX + 36 * dpr, baseDirY - 18 * dpr);
+    ctx.lineTo(baseDirX + 28 * dpr, baseDirY - 24 * dpr);
+    ctx.lineTo(baseDirX - 4 * dpr, baseDirY - 6 * dpr);
     ctx.closePath();
     ctx.fill();
   }
   ctx.restore();
 
-  // 6. Projecao do card 2D em tiras verticais para perspectiva diagonal nitida
-  const numTiras = 96;
+  // 6. Projecao do card 2D em tiras verticais finas com suavizacao alta
+  const numTiras = 140;
   for (let i = 0; i < numTiras; i++) {
     const t0 = i / numTiras;
     const t1 = (i + 1.35) / numTiras;
@@ -1184,6 +1389,7 @@ export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
     const vetY = yBase - yTopo;
 
     ctx.save();
+    ativarSuavizacaoMaxima(ctx);
     ctx.setTransform(
       Math.max(0.5, dxCol) / sw,
       dyIncl / Math.max(1, dxCol),
@@ -1198,9 +1404,9 @@ export function desenharMockupPlaquinha3D(canvas, itemPrato = {}, opcoes = {}) {
 
   // 7. Canaletas metalicas caso o modelo seja o Suporte de Aluminio
   if (!ehPapelDobrado) {
-    desenharCanaletaAluminio(ctx, topoEsqX, topoEsqY, baseEsqX, baseEsqY, 11);
-    desenharCanaletaAluminio(ctx, topoDirX, topoDirY, baseDirX, baseDirY, 11);
-    desenharCanaletaAluminio(ctx, baseEsqX - 2, baseEsqY + 1, baseDirX + 2, baseDirY + 1, 8);
+    desenharCanaletaAluminio(ctx, topoEsqX, topoEsqY, baseEsqX, baseEsqY, 11 * dpr);
+    desenharCanaletaAluminio(ctx, topoDirX, topoDirY, baseDirX, baseDirY, 11 * dpr);
+    desenharCanaletaAluminio(ctx, baseEsqX - 2 * dpr, baseEsqY + 1 * dpr, baseDirX + 2 * dpr, baseDirY + 1 * dpr, 8 * dpr);
   }
 }
 
@@ -1236,7 +1442,6 @@ function obterTexturaCenarioMockup(larg, alt) {
   c.height = alt;
   const ctx = c.getContext('2d');
 
-  // 1. Fundo superior: Buffet aquecido desfocado (inox + tons quentes de alimentos)
   const horizY = alt * 0.43;
   const gradFundo = ctx.createLinearGradient(0, 0, 0, horizY);
   gradFundo.addColorStop(0, '#1C1917');
@@ -1246,8 +1451,7 @@ function obterTexturaCenarioMockup(larg, alt) {
   ctx.fillRect(0, 0, larg, horizY + 20);
 
   ctx.save();
-  ctx.filter = 'blur(12px)';
-  // Cubas de inox e alimentos quentes ao fundo
+  ctx.filter = `blur(${Math.max(10, Math.round(larg * 0.016))}px)`;
   ctx.fillStyle = '#D97706';
   ctx.beginPath();
   ctx.ellipse(larg * 0.72, horizY * 0.62, larg * 0.28, alt * 0.11, -0.05, 0, Math.PI * 2);
@@ -1262,7 +1466,6 @@ function obterTexturaCenarioMockup(larg, alt) {
   ctx.fillRect(0, horizY - 26, larg, 22);
   ctx.restore();
 
-  // 2. Bancada diagonal em Pedra Verde Ubatuba (preta aos olhos com cristais esverdeados escuros)
   const gradPedra = ctx.createLinearGradient(0, horizY - 10, larg * 0.4, alt);
   gradPedra.addColorStop(0, '#161B18');
   gradPedra.addColorStop(0.35, '#0B0F0D');
@@ -1277,18 +1480,17 @@ function obterTexturaCenarioMockup(larg, alt) {
   ctx.closePath();
   ctx.fill();
 
-  // Granulacao mineral sutil da pedra Verde Ubatuba polida
   let semente = 4219;
   const pseudoRand = () => {
     semente = (semente * 16807) % 2147483647;
     return (semente - 1) / 2147483646;
   };
 
-  for (let i = 0; i < 1100; i++) {
+  for (let i = 0; i < 1400; i++) {
     const px = pseudoRand() * larg;
     const limTopo = (horizY - 14) + (px / larg) * 44;
     const py = limTopo + pseudoRand() * (alt - limTopo);
-    const tam = 0.7 + pseudoRand() * 2.4;
+    const tam = 0.8 + pseudoRand() * 2.8;
     const claro = pseudoRand() > 0.72;
 
     ctx.fillStyle = claro
@@ -1297,7 +1499,6 @@ function obterTexturaCenarioMockup(larg, alt) {
     ctx.fillRect(px, py, tam, tam * 0.75);
   }
 
-  // Brilho especular diagonal do polimento da pedra
   const reflexo = ctx.createLinearGradient(0, horizY, larg, alt * 0.85);
   reflexo.addColorStop(0, 'rgba(255,255,255,0.08)');
   reflexo.addColorStop(0.5, 'rgba(255,255,255,0.015)');
@@ -1310,7 +1511,7 @@ function obterTexturaCenarioMockup(larg, alt) {
 }
 
 
-// Bloco 8: Montagem das Folhas A4 a 300 DPI (Centralizadas) e Download do PDF
+// Bloco 8: Montagem das Folhas A4 Nitidas (Centralizadas) e Download do PDF em PNG 360 DPI
 export function expandirCopiasItensValidados(listaItens = []) {
   const expandida = [];
   listaItens.forEach(item => {
@@ -1326,7 +1527,14 @@ export function gerarCanvasesFolhasA4(listaItensValidados = [], opcoes = {}) {
   const layoutGlobal = opcoes.layoutGlobal || {};
   const categorias = opcoes.categorias || [];
   const ocultarEtiquetas = Boolean(opcoes.ocultarEtiquetasImpressao);
-  const escalaRender = Number(opcoes.escalaQualidade) || 1; // 1 = 300 DPI exatos
+
+  const escalaSolicitada = Number(opcoes.escalaQualidade) || 1;
+  const dprTela = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+
+  // Eleva automaticamente a nitidez da previa em tela sem pesar dispositivos moveis
+  const escalaRender = escalaSolicitada < 1
+    ? Math.max(0.8, Math.min(1.1, 0.75 * dprTela))
+    : escalaSolicitada;
 
   const geometria = calcularGeometriaFolhaA4(layoutGlobal);
   const pxPorMm = PX_POR_MM_300DPI * escalaRender;
@@ -1345,6 +1553,7 @@ export function gerarCanvasesFolhasA4(listaItensValidados = [], opcoes = {}) {
     canvasFolha.width = largFolhaPx;
     canvasFolha.height = altFolhaPx;
     const ctx = canvasFolha.getContext('2d');
+    ativarSuavizacaoMaxima(ctx);
 
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, largFolhaPx, altFolhaPx);
@@ -1362,35 +1571,35 @@ export function gerarCanvasesFolhasA4(listaItensValidados = [], opcoes = {}) {
       const col = idxLocal % geometria.colunas;
       const lin = Math.floor(idxLocal / geometria.colunas);
 
-      const slotX = inicioXPx + col * largCardPx;
-      const slotY = inicioYPx + lin * altSlotPx;
+      const slotX = Math.round(inicioXPx + col * largCardPx);
+      const slotY = Math.round(inicioYPx + lin * altSlotPx);
+      const largCardInt = Math.round(largCardPx);
+      const altFrenteInt = Math.round(altFrentePx);
+      const altSlotInt = Math.round(altSlotPx);
 
       if (geometria.ehPapelDobrado) {
-        // Metade superior: aba traseira de apoio + linha pontilhada de dobra
         const estiloCard = resolverEstiloVisualPrato(item, layoutGlobal, categorias);
         ctx.fillStyle = estiloCard.corFundo;
-        ctx.fillRect(slotX, slotY, largCardPx, altFrentePx);
+        ctx.fillRect(slotX, slotY, largCardInt, altFrenteInt);
 
-        // Linha guia de dobra central
         ctx.save();
         ctx.strokeStyle = '#94A3B8';
         ctx.lineWidth = Math.max(1, 0.22 * pxPorMm);
         ctx.setLineDash([4 * escalaRender, 4 * escalaRender]);
         ctx.beginPath();
-        ctx.moveTo(slotX, slotY + altFrentePx);
-        ctx.lineTo(slotX + largCardPx, slotY + altFrentePx);
+        ctx.moveTo(slotX, slotY + altFrenteInt);
+        ctx.lineTo(slotX + largCardInt, slotY + altFrenteInt);
         ctx.stroke();
         ctx.restore();
 
-        // Metade inferior: frente principal da plaquinha
-        desenharCardEmContexto(ctx, slotX, slotY + altFrentePx, largCardPx, altFrentePx, item, {
+        desenharCardEmContexto(ctx, slotX, slotY + altFrenteInt, largCardInt, altFrenteInt, item, {
           layoutGlobal,
           categorias,
           ocultarEtiquetas,
           larguraRefMm: geometria.larguraCardMm
         });
       } else {
-        desenharCardEmContexto(ctx, slotX, slotY, largCardPx, altFrentePx, item, {
+        desenharCardEmContexto(ctx, slotX, slotY, largCardInt, altFrenteInt, item, {
           layoutGlobal,
           categorias,
           ocultarEtiquetas,
@@ -1398,12 +1607,11 @@ export function gerarCanvasesFolhasA4(listaItensValidados = [], opcoes = {}) {
         });
       }
 
-      // Linha discreta externa de recorte (tesoura / guilhotina)
       ctx.save();
       ctx.strokeStyle = '#CBD5E1';
       ctx.lineWidth = Math.max(1, 0.18 * pxPorMm);
       ctx.setLineDash([5 * escalaRender, 4 * escalaRender]);
-      ctx.strokeRect(slotX, slotY, largCardPx, altSlotPx);
+      ctx.strokeRect(slotX, slotY, largCardInt, altSlotInt);
       ctx.restore();
     });
 
@@ -1419,14 +1627,14 @@ export async function baixarPdfFolhasA4(listaItensValidados = [], opcoes = {}) {
     throw new Error('Biblioteca jsPDF nao encontrada na pagina.');
   }
 
-  // Garante que as fontes carregadas no navegador estejam prontas antes da impressao 300 DPI
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
   }
 
+  // Renderiza a 360 DPI (1.2x de 300 DPI) e exporta em PNG sem perdas para nitidez total da logo
   const { folhas, geometria } = gerarCanvasesFolhasA4(listaItensValidados, {
     ...opcoes,
-    escalaQualidade: 1
+    escalaQualidade: 1.2
   });
 
   const orientacaoJsPdf = geometria.orientacao === 'paisagem' ? 'landscape' : 'portrait';
@@ -1441,10 +1649,10 @@ export async function baixarPdfFolhasA4(listaItensValidados = [], opcoes = {}) {
     if (indice > 0) {
       pdf.addPage('a4', orientacaoJsPdf);
     }
-    const imgJpegAlta = canvasFolha.toDataURL('image/jpeg', 0.96);
+    const imgPngSemPerda = canvasFolha.toDataURL('image/png');
     pdf.addImage(
-      imgJpegAlta,
-      'JPEG',
+      imgPngSemPerda,
+      'PNG',
       0,
       0,
       geometria.larguraFolhaMm,

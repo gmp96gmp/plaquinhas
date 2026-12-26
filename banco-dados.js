@@ -9,7 +9,7 @@
 
 // Bloco 1: Credenciais Padrao de Conexao (Podem ser preenchidas aqui ou na engrenagem do site)
 const CONEXAO_PADRAO_CODIGO = {
-  supabaseUrl: 'https://qthpnnfevfvxgadvbaxx.supabase.co/rest/v1/',
+  supabaseUrl: 'https://qthpnnfevfvxgadvbaxx.supabase.co',
   supabaseAnonKey: 'sb_publishable_K8eVD6T1k1Ld6eWIhcrG5A_uaVBmoVp',
   urlPonteDrive: 'https://script.google.com/macros/s/AKfycbzmpHw9Ex5cZdbuMWXFQKAawc4K7dkFrYE99TFRU4kmzeqrttPAw6Ra978z9xBye_L-8A/exec',
   repoGithub: 'gmp96gmp/plaquinhas',

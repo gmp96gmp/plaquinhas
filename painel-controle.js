@@ -1835,4 +1835,126 @@ function vincularEventosGlobais() {
 
   // Modal 5: Configuracoes do Sistema e Banco de Dados
   el('btn-fechar-modal-configuracoes').addEventListener('click', () => el('modal-configuracoes-sistema').classList.add('oculto'));
-  document.querySelectorAll('.aba-cfg').
+  document.querySelectorAll('.aba-cfg').forEach(btn => {
+    btn.addEventListener('click', () => alternarAbaConfiguracoes(btn.dataset.abaCfg));
+  });
+
+  el('input-busca-catalogo').addEventListener('input', renderizarAbaCatalogoPratos);
+  el('btn-novo-prato-catalogo').addEventListener('click', () => abrirFormularioEditorPratoCatalogo(null));
+  el('btn-cancelar-prato-catalogo').addEventListener('click', () => el('form-editor-prato-catalogo').classList.add('oculto'));
+
+  el('form-editor-prato-catalogo').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const avisosMarcados = Array.from(
+      document.querySelectorAll('input[name="chk-etiqueta-cat"]:checked')
+    ).map(c => c.value);
+
+    await salvarPrato({
+      id: el('input-cat-prato-id').value || undefined,
+      nome: el('input-cat-prato-nome').value,
+      categoria_id: el('select-cat-prato-categoria').value,
+      etiquetas_avisos: avisosMarcados,
+      texto_ingredientes: el('input-cat-prato-ingredientes').value,
+      descricao_comercial: el('input-cat-prato-descricao').value,
+      eh_sub_receita: el('chk-cat-prato-subreceita').checked
+    });
+
+    el('form-editor-prato-catalogo').classList.add('oculto');
+    renderizarAbaCatalogoPratos();
+    renderizarAbaHistoricoAuditoria();
+    exibirNotificacao('Prato salvo no catálogo!');
+  });
+
+  el('lista-catalogo-pratos').addEventListener('click', async ev => {
+    const btnEditar = ev.target.closest('[data-editar-prato-banco]');
+    if (btnEditar) {
+      const prato = listarPratos().find(p => p.id === btnEditar.dataset.editarPratoBanco);
+      if (prato) abrirFormularioEditorPratoCatalogo(prato);
+      return;
+    }
+    const btnExcluir = ev.target.closest('[data-excluir-prato-banco]');
+    if (btnExcluir) {
+      await excluirPrato(btnExcluir.dataset.excluirPratoBanco);
+      renderizarAbaCatalogoPratos();
+      renderizarAbaHistoricoAuditoria();
+      exibirNotificacao('Prato removido.');
+    }
+  });
+
+  el('btn-adicionar-termo-dic').addEventListener('click', async () => {
+    try {
+      await salvarTermoDicionario(el('input-dic-digitado').value, el('input-dic-padrao').value);
+      el('input-dic-digitado').value = '';
+      el('input-dic-padrao').value = '';
+      renderizarAbaDicionarioMarca();
+      exibirNotificacao('Regra de grafia adicionada!');
+    } catch (erro) {
+      exibirNotificacao(erro.message);
+    }
+  });
+
+  el('lista-termos-dicionario').addEventListener('click', async ev => {
+    const btn = ev.target.closest('[data-excluir-termo-dic]');
+    if (btn) {
+      await excluirTermoDicionario(btn.dataset.excluirTermoDic);
+      renderizarAbaDicionarioMarca();
+    }
+  });
+
+  el('lista-historico-auditoria').addEventListener('click', async ev => {
+    const btn = ev.target.closest('[data-restaurar-historico]');
+    if (!btn) return;
+    try {
+      await restaurarVersaoHistorico(btn.dataset.restaurarHistorico);
+      renderizarAbaCatalogoPratos();
+      renderizarAbaHistoricoAuditoria();
+      exibirNotificacao('Versão restaurada com sucesso!');
+    } catch (erro) {
+      exibirNotificacao(erro.message);
+    }
+  });
+
+  el('btn-salvar-testar-conexoes').addEventListener('click', async () => {
+    salvarConfigConexao({
+      usuarioAtual: el('input-cfg-usuario').value,
+      supabaseUrl: el('input-cfg-supabase-url').value,
+      supabaseAnonKey: el('input-cfg-supabase-key').value,
+      urlPonteDrive: el('input-cfg-drive-url').value,
+      repoGithub: el('input-cfg-github-repo').value
+    });
+
+    await inicializarBancoDados();
+    await sincronizarAtivosVisuais();
+    atualizarIndicadorConexao();
+    atualizarPainelFilaInterface();
+    renderizarAbaCatalogoPratos();
+    exibirNotificacao('Conexões salvas e sincronizadas!');
+  });
+
+  el('btn-exportar-json').addEventListener('click', () => {
+    const blob = new Blob([exportarBackupJson()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `backup-matos-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  });
+
+  el('btn-importar-json').addEventListener('click', () => el('input-importar-json').click());
+  el('input-importar-json').addEventListener('change', async ev => {
+    const arq = ev.target.files?.[0];
+    if (!arq) return;
+    try {
+      const texto = await arq.text();
+      importarBackupJson(texto);
+      renderizarAbaCatalogoPratos();
+      atualizarPainelFilaInterface();
+      exibirNotificacao('Backup importado com sucesso!');
+    } catch (erro) {
+      exibirNotificacao(erro.message);
+    }
+  });
+}
+
+document.addEventListener('DOMContentLoaded', iniciarAplicacao);
